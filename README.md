@@ -4,6 +4,8 @@ A video playing as coloured ASCII art in the corner of your terminal, on a loop,
 
 ![the player running in a corner pane](demo.gif)
 
+The same thing as a 14 second mp4: [demo.mp4](demo.mp4).
+
 One Python file, no pip installs. It calls `ffmpeg` to decode, and `yt-dlp` if you hand it a URL.
 
 ## What it actually is
