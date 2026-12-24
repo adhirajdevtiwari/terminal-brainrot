@@ -13,6 +13,7 @@ Nothing to pip install.
     python brainrot.py clip.mp4 --loop --pane 40x22 --corner br --border
     python brainrot.py https://www.youtube.com/shorts/XXXXXXXXXXX --loop --pane 34x20
     python brainrot.py clip.mp4 --mode braille --pane 40x20
+    python brainrot.py --feed "https://www.youtube.com/@channel/shorts" --pane 28x30
 
 Press q (or Ctrl+C) to quit.
 """
@@ -22,10 +23,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import queue
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 BLOCK = "\u2580"           # U+2580 UPPER HALF BLOCK
@@ -164,6 +168,20 @@ def need_ffmpeg():
     raise SystemExit(2)
 
 
+def log(message: str) -> None:
+    """Progress output. Silent on a terminal, printed when redirected to a file.
+
+    A pane is drawn on the same terminal, so anything written to it mid-play
+    would scroll the screen and break the illusion.
+    """
+    try:
+        if sys.stderr.isatty():
+            return
+    except Exception:
+        pass
+    sys.stderr.write(message)
+
+
 def is_url(text: str) -> bool:
     lowered = text.lower()
     return lowered.startswith("http://") or lowered.startswith("https://")
@@ -202,8 +220,7 @@ def fetch_url(ytdlp: str, url: str, cache_dir: str, no_cache: bool) -> str:
     if os.path.exists(target) and os.path.getsize(target) > 0 and not no_cache:
         return target
 
-    sys.stderr.write("fetching %s\n" % url)
-    sys.stderr.flush()
+    log("fetching %s\n" % url)
     # 720p max: a corner pane is a few dozen cells wide, so anything bigger is
     # downloaded only to be thrown away, and the decode costs CPU for nothing.
     cmd = [
@@ -212,7 +229,7 @@ def fetch_url(ytdlp: str, url: str, cache_dir: str, no_cache: bool) -> str:
         "--merge-output-format", "mp4",
         "-o", target, url,
     ]
-    result = subprocess.run(cmd)
+    result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0 or not os.path.exists(target):
         sys.stderr.write(
             "\nyt-dlp could not fetch that URL (exit %d).\n"
@@ -296,12 +313,13 @@ class Decoder:
     """ffmpeg, decoding straight into raw RGB frames on a pipe."""
 
     def __init__(self, ffmpeg: str, path: str, width: int, height: int,
-                 loop: bool = False):
+                 loop: bool = False, rate: float = None):
         self.ffmpeg = ffmpeg
         self.path = path
         self.width = width
         self.height = height
         self.loop = loop
+        self.rate = rate
         self.frame_bytes = width * height * 3
         self.proc = None
         self.start(0.0)
@@ -317,10 +335,15 @@ class Decoder:
             cmd += ["-stream_loop", "-1"]
         if seek > 0:
             cmd += ["-ss", "%.3f" % seek]
+        # a frame rate cap has to drop frames, not stretch the clip: resample
+        # in ffmpeg so a 60 fps source still lasts 60 seconds at --fps 30
+        filters = "scale=%d:%d:flags=area,setsar=1" % (self.width, self.height)
+        if self.rate:
+            filters += ",fps=%g" % self.rate
         cmd += [
             "-i", self.path,
             "-an", "-sn", "-dn",                       # no audio, subs or data
-            "-vf", "scale=%d:%d:flags=area,setsar=1" % (self.width, self.height),
+            "-vf", filters,
             "-f", "rawvideo",
             "-pix_fmt", "rgb24",
             "-",
@@ -594,179 +617,441 @@ def draw_border(pane_top: int, pane_left: int, pane_cols: int, pane_rows: int,
 
 
 # --------------------------------------------------------------------------
+# one clip
+# --------------------------------------------------------------------------
+
+class Player:
+    """Everything one run needs: where the pane is, how to draw, and the clock."""
+
+    def __init__(self, args, ffmpeg, ffprobe):
+        self.args = args
+        self.ffmpeg = ffmpeg
+        self.ffprobe = ffprobe
+        self.out = sys.stdout
+        self.keyboard = Keyboard()
+        self.pane = None
+        if args.pane:
+            width, height = args.pane.lower().split("x")
+            self.pane = (max(8, int(width)), max(4, int(height)))
+        self.mode = "ramp" if args.ramp else args.mode
+        self.sub_x, self.sub_y = MODE_GRID[self.mode]
+        self.shown = 0
+        self.dropped = 0
+        self.rendered_time = 0.0
+        self.payload = ""
+        self.last_size = term_size()
+        self.prev_last_paint = None      # when the last frame of the last clip went out
+        self.first_paint = None
+        self.last_paint = None
+        self.switch_gap_ms = None
+        self.clip_seconds = 0.0
+
+    def layout(self, aspect):
+        """Where the picture goes, for a clip of this shape."""
+        if self.pane:
+            term_cols, term_rows = term_size()
+            # --pane WxH is a maximum: the picture keeps its own shape and the
+            # frame hugs it, so a portrait clip in a wide box does not leave a
+            # band of dead space on either side.
+            cols, rows = fit_in_box(self.pane[0], self.pane[1], aspect,
+                                    self.args.cell_aspect)
+            cols = min(cols, max(4, term_cols - 2))
+            rows = min(rows, max(2, term_rows - 2))
+            top, left = pane_origin(term_cols, term_rows, cols, rows,
+                                    self.args.corner, self.args.border)
+            return cols, rows, top, left
+        term_cols, term_rows = term_size()
+        if self.args.width:
+            term_cols = self.args.width
+        if self.args.height:
+            term_rows = self.args.height
+        cols, rows = fit_grid(term_cols, term_rows, aspect, self.args.cell_aspect)
+        return cols, rows, 1, 1
+
+    def renderer(self, cols, rows, top, left):
+        at = (top, left) if self.pane else (None, None)
+        ramp = self.args.ramp
+        if self.mode == "ramp":
+            return lambda px: render_ramp(px, cols, rows, ramp, at[0], at[1])
+        if self.mode == "quad":
+            return lambda px: render_quad(px, cols, rows, at[0], at[1])
+        if self.mode == "braille":
+            return lambda px: render_braille(px, cols, rows, at[0], at[1])
+        return lambda px: render_halfblock(px, cols, rows, at[0], at[1])
+
+    def prepare(self, path, info):
+        """Spawn a decoder for a clip and pull its first frame, before it is due.
+
+        This is what keeps the switch between clips free of a visible gap: by
+        the time the current clip ends, the next one is already decoded and
+        waiting with a frame in hand.
+        """
+        aspect = video_aspect(info)
+        source_fps = video_fps(info)
+        fps = self.args.fps or source_fps
+        rate = fps if fps < source_fps - 0.01 else None
+        cols, rows, top, left = self.layout(aspect)
+        decoder = Decoder(self.ffmpeg, path, cols * self.sub_x,
+                          rows * self.sub_y, loop=False, rate=rate)
+        first = decoder.read()
+        if first is None:
+            decoder.close()
+            raise RuntimeError("no decodable frames")
+        return {"path": path, "aspect": aspect, "fps": fps, "rate": rate,
+                "cols": cols, "rows": rows, "top": top, "left": left,
+                "decoder": decoder, "first": first}
+
+    def play_stream(self, prepared, loop=False):
+        """Play one clip to its end. Returns 'ended', 'quit' or 'budget'."""
+        cols, rows = prepared["cols"], prepared["rows"]
+        top, left = prepared["top"], prepared["left"]
+        decoder = prepared["decoder"]
+        frame = prepared["first"]
+        fps = prepared["fps"]
+        frame_dur = 1.0 / fps
+        render = self.renderer(cols, rows, top, left)
+        if self.pane and self.args.border:
+            self.out.write(draw_border(top, left, cols, rows, self.args.label))
+            self.out.flush()
+
+        started = time.perf_counter()
+        index = 0
+        try:
+            while True:
+                key = self.keyboard.key()
+                if key and key.lower() in ("q", "\x03"):
+                    return "quit"
+
+                now = time.perf_counter()
+                target = started + index * frame_dur
+                if now > target + frame_dur:                 # late: skip ahead
+                    skip = min(int((now - target) / frame_dur), 120)
+                    for _ in range(skip):
+                        if decoder.read() is None:
+                            return "ended"
+                        index += 1
+                        self.dropped += 1
+
+                t0 = time.perf_counter()
+                self.payload = render(frame)
+                self.out.write(self.payload)
+                self.out.flush()
+                painted = time.perf_counter()
+                self.rendered_time += painted - t0
+                self.shown += 1
+                index += 1
+                if index == 1:
+                    self.first_paint = painted
+                    # the honest gap: from the last frame of the previous clip to
+                    # the first frame of this one, minus one normal frame
+                    if self.prev_last_paint is None:
+                        self.switch_gap_ms = None
+                    else:
+                        self.switch_gap_ms = int(
+                            (painted - self.prev_last_paint - frame_dur) * 1000)
+                self.last_paint = painted
+
+                if self.args.max_frames and self.shown >= self.args.max_frames:
+                    return "budget"
+
+                wait = started + index * frame_dur - time.perf_counter()
+                if wait > 0:
+                    time.sleep(wait)
+
+                frame = decoder.read()
+                if frame is None:
+                    return "ended"
+
+                if index % 15 == 0:                          # terminal resized?
+                    size = term_size()
+                    if size != self.last_size:
+                        self.last_size = size
+                        pos = index * frame_dur
+                        cols, rows, top, left = self.layout(prepared["aspect"])
+                        render = self.renderer(cols, rows, top, left)
+                        decoder.close()
+                        decoder = Decoder(self.ffmpeg, prepared["path"],
+                                          cols * self.sub_x, rows * self.sub_y,
+                                          rate=prepared.get("rate"))
+                        decoder.start(pos)
+                        if self.pane and self.args.border:
+                            self.out.write(draw_border(top, left, cols, rows,
+                                                       self.args.label))
+                        started = time.perf_counter() - pos
+        finally:
+            decoder.close()
+            if self.first_paint is not None and self.last_paint is not None:
+                self.clip_seconds = self.last_paint - self.first_paint
+            self.prev_last_paint = self.last_paint
+
+    def status(self, extra=""):
+        elapsed = self.rendered_time
+        per_frame = (elapsed / self.shown * 1000.0) if self.shown else 0.0
+        sys.stderr.write(
+            "frames %d shown / %d dropped  render %.1f ms/frame  %.1f KB/frame%s\n"
+            % (self.shown, self.dropped, per_frame,
+               (len(self.payload) / 1024.0) if self.shown else 0.0, extra))
+
+
+# --------------------------------------------------------------------------
+# feed mode
+# --------------------------------------------------------------------------
+
+class FeedSource:
+    """A list of clips from a channel, a playlist, a single video or a file.
+
+    yt-dlp resolves the list in flat-playlist mode: no per-video metadata, one
+    cheap request, and no attempt to download anything until a clip is due.
+    """
+
+    def __init__(self, ytdlp, source, shuffle):
+        self.ytdlp = ytdlp
+        self.source = source
+        self.shuffle = shuffle
+        self.queue = []
+        self.seen = set()
+        self.rounds = 0
+        self.delivered = 0
+        self.failures = 0
+
+    def resolve(self):
+        cmd = [self.ytdlp, "--flat-playlist", "--no-warnings", "-q",
+               "--print", "%(url)s"]
+        # a plain file of URLs goes in through -a; anything else is the source
+        if not is_url(self.source) and os.path.exists(self.source):
+            cmd += ["-a", self.source]
+        else:
+            cmd.append(self.source)
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        urls = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if not urls and result.returncode != 0:
+            log("yt-dlp could not list %s: %s\n"
+                % (self.source, (result.stderr or "").strip()[:300]))
+        if self.shuffle:
+            random.shuffle(urls)
+        return urls
+
+    def next(self):
+        if not self.queue:
+            self.rounds += 1
+            fresh = self.resolve()
+            if not fresh:
+                self.failures += 1
+                return None
+            unseen = [url for url in fresh if url not in self.seen]
+            self.seen.update(fresh)
+            # newly posted clips first, then the rest of the list again: the
+            # feed never ends, and a new upload shows up on the next lap
+            self.queue = unseen + [url for url in fresh if url not in set(unseen)]
+        self.delivered += 1
+        return self.queue.pop(0)
+
+
+def trim_cache(cache_dir, limit_bytes):
+    """Keep the clip cache under a size cap, oldest file first."""
+    if limit_bytes <= 0:
+        return
+    entries = []
+    for name in os.listdir(cache_dir):
+        path = os.path.join(cache_dir, name)
+        try:
+            stat = os.stat(path)
+        except OSError:
+            continue
+        entries.append((stat.st_mtime, stat.st_size, path))
+    total = sum(entry[1] for entry in entries)
+    for _, size, path in sorted(entries):
+        if total <= limit_bytes:
+            break
+        try:
+            os.remove(path)
+            total -= size
+        except OSError:
+            pass
+
+
+class Prefetcher(threading.Thread):
+    """Fetch and decode the next clip while the current one is playing."""
+
+    def __init__(self, feed, fetch, prepare, verbose):
+        super().__init__(daemon=True)
+        self.feed = feed
+        self.fetch = fetch
+        self.prepare = prepare
+        self.verbose = verbose
+        self.queue = queue.Queue(maxsize=1)
+        self.stop_flag = threading.Event()
+        self.skipped = 0
+
+    def run(self):
+        while not self.stop_flag.is_set():
+            try:
+                url = self.feed.next()
+            except Exception as exc:                     # a listing failure
+                url = None
+                if self.verbose:
+                    log("feed listing failed: %s\n" % exc)
+            if url is None:
+                # a listing that never works at all is a bad source, not a blip
+                if self.feed.delivered == 0 and self.feed.failures >= 3:
+                    self.stop_flag.set()
+                    log("could not start a feed from %s\n" % self.feed.source)
+                    break
+                time.sleep(3.0)
+                continue
+            try:
+                path = self.fetch(url)
+                item = self.prepare(url, path)
+            except Exception as exc:
+                # one dead clip must never stop the feed
+                self.skipped += 1
+                if self.verbose:
+                    log("skipping %s: %s\n" % (url, exc))
+                continue
+            item["url"] = url
+            while not self.stop_flag.is_set():
+                try:
+                    self.queue.put(item, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+            else:
+                item["decoder"].close()
+
+    def take(self, timeout=None):
+        while True:
+            try:
+                return self.queue.get(timeout=timeout if timeout else 0.5)
+            except queue.Empty:
+                if self.stop_flag.is_set():
+                    return None
+
+
+# --------------------------------------------------------------------------
 # main loop
 # --------------------------------------------------------------------------
 
 def play(args) -> int:
     enable_ansi()
     ffmpeg, ffprobe = need_ffmpeg()
-
-    source = args.video
-    if is_url(source):
-        ytdlp = need_ytdlp()
-        source = fetch_url(ytdlp, source, args.cache_dir, args.no_cache)
-    elif not os.path.exists(source):
-        sys.stderr.write("No such file: %s\n" % source)
-        return 2
-
-    info = probe(ffprobe, source)
-    aspect = video_aspect(info)
-    fps = args.fps or video_fps(info)
-    frame_dur = 1.0 / fps
-    duration = info.get("duration", "N/A")
-
-    pane = None
-    if args.pane:
-        try:
-            pw, ph = args.pane.lower().split("x")
-            pane = (max(8, int(pw)), max(4, int(ph)))
-        except Exception:
-            sys.stderr.write("--pane wants WxH in cells, like --pane 40x22\n")
-            return 2
-
-    ramp = args.ramp
-    mode = "ramp" if ramp else args.mode
-    sub_x, sub_y = MODE_GRID[mode]
-
-    # geometry: either fill the terminal, or sit inside a fixed corner box
-    def layout():
-        if pane:
-            term_cols, term_rows = term_size()
-            # --pane WxH is a maximum: the picture keeps its own shape and the
-            # frame hugs it, so a portrait clip in a wide box does not leave a
-            # band of dead space on either side.
-            cols, rows = fit_in_box(pane[0], pane[1], aspect, args.cell_aspect)
-            # a pane bigger than the terminal would run off the edge
-            cols = min(cols, max(4, term_cols - 2))
-            rows = min(rows, max(2, term_rows - 2))
-            top, left = pane_origin(term_cols, term_rows, cols, rows,
-                                    args.corner, args.border)
-            return cols, rows, top, left
-        term_cols, term_rows = term_size()
-        if args.width:
-            term_cols = args.width
-        if args.height:
-            term_rows = args.height
-        cols, rows = fit_grid(term_cols, term_rows, aspect, args.cell_aspect)
-        return cols, rows, 1, 1
-
-    cols, rows, top, left = layout()
-
-    def make_renderer(c, r):
-        """c and r are CELL counts; the pixel grid is sub_x by sub_y per cell."""
-        at = (top, left) if pane else (None, None)
-        if mode == "ramp":
-            return lambda px: render_ramp(px, c, r, ramp, at[0], at[1])
-        if mode == "quad":
-            return lambda px: render_quad(px, c, r, at[0], at[1])
-        if mode == "braille":
-            return lambda px: render_braille(px, c, r, at[0], at[1])
-        return lambda px: render_halfblock(px, c, r, at[0], at[1])
-
-    render = make_renderer(cols, rows)
-    decoder = Decoder(ffmpeg, source, cols * sub_x, rows * sub_y, loop=args.loop)
-    keyboard = Keyboard()
-    out = sys.stdout
-    shown = dropped = 0
-    rendered_time = 0.0
-    started = time.perf_counter()
-    last_size = term_size()
-    payload = ""
+    player = Player(args, ffmpeg, ffprobe)
+    out = player.out
     exit_code = 0
 
+    if not args.feed:
+        source = args.video
+        if is_url(source):
+            source = fetch_url(need_ytdlp(), source, args.cache_dir, args.no_cache)
+        elif not os.path.exists(source):
+            sys.stderr.write("No such file: %s\n" % source)
+            return 2
+        info = probe(ffprobe, source)
+
     out.write(HIDE_CURSOR + NO_WRAP)
-    if pane:
-        # never clear: whatever he was doing stays on screen, minus the box
-        if args.border:
-            out.write(draw_border(top, left, cols, rows, args.label))
-    else:
-        out.write(RESET + HOME)
+    if not args.feed and args.pane and args.border:
+        pass                                    # drawn per clip, once the shape is known
     out.flush()
+
     try:
-        index = 0
-        while True:
-            key = keyboard.key()
-            if key and key.lower() in ("q", "\x03"):
-                break
-
-            now = time.perf_counter()
-            target = started + index * frame_dur
-            if now > target + frame_dur:                     # late: skip ahead
-                skip = min(int((now - target) / frame_dur), 120)
-                for _ in range(skip):
-                    if decoder.read() is None:
-                        break
-                    index += 1
-                    dropped += 1
-                now = time.perf_counter()
-
-            frame = decoder.read()
-            if frame is None:
-                break
-            t0 = time.perf_counter()
-            payload = render(frame)
-            out.write(payload)
-            out.flush()
-            rendered_time += time.perf_counter() - t0
-            shown += 1
-            index += 1
-
-            if args.max_frames and shown >= args.max_frames:
-                break
-
-            # terminal resized mid-play? re-fit and resume from the same moment
-            if shown % 15 == 0:
-                size = term_size()
-                if size != last_size:
-                    last_size = size
-                    pos = index * frame_dur
-                    if not args.loop and duration not in ("N/A", ""):
-                        try:
-                            pos = pos % float(duration)
-                        except ValueError:
-                            pass
-                    cols, rows, top, left = layout()
-                    render = make_renderer(cols, rows)
-                    decoder = Decoder(ffmpeg, source, cols * sub_x, rows * sub_y,
-                                      loop=args.loop)
-                    decoder.start(pos)
-                    if pane and args.border:
-                        out.write(draw_border(top, left, cols, rows, args.label))
-                    started = time.perf_counter() - pos
-
-            wait = started + index * frame_dur - time.perf_counter()
-            if wait > 0:
-                time.sleep(wait)
+        if args.feed:
+            exit_code = play_feed(player, args)
+        else:
+            prepared = player.prepare(source, info)
+            if args.loop:
+                prepared["decoder"].close()
+                cols, rows, top, left = player.layout(prepared["aspect"])
+                decoder = Decoder(ffmpeg, source, cols * player.sub_x,
+                                  rows * player.sub_y, loop=True,
+                                  rate=prepared.get("rate"))
+                prepared["decoder"] = decoder
+                prepared["first"] = decoder.read()
+                if prepared["first"] is None:
+                    raise SystemExit("could not decode the first frame of %s" % source)
+            if not args.pane:
+                out.write(RESET + HOME)
+                out.flush()
+            player.play_stream(prepared, loop=args.loop)
     except KeyboardInterrupt:
         pass
     finally:
-        keyboard.restore()
-        decoder.close()
-        elapsed = time.perf_counter() - started
+        player.keyboard.restore()
         out.write(RESET + WRAP + SHOW_CURSOR)
-        if pane:
-            out.write("\x1b[%d;1H\n" % (last_size[1],))
+        if args.pane:
+            out.write("\x1b[%d;1H\n" % (term_size()[1],))
         else:
             out.write("\n")
         out.flush()
         if args.stats or os.environ.get("BRAINROT_STATS"):
-            avg = shown / elapsed if elapsed > 0 else 0.0
-            per_frame = (rendered_time / shown * 1000.0) if shown else 0.0
-            bytes_per_frame = len(payload) if shown else 0
-            sys.stderr.write(
-                "grid %dx%d at %d,%d  fps %.2f  frames %d shown / %d dropped  "
-                "%.1fs  avg %.1f fps  render %.1f ms/frame  %.1f KB/frame\n"
-                % (cols, rows, top, left, fps, shown, dropped, elapsed, avg,
-                   per_frame, bytes_per_frame / 1024.0)
-            )
+            player.status()
     return exit_code
+
+
+def play_feed(player, args) -> int:
+    """Play one clip after another, forever."""
+    ytdlp = need_ytdlp()
+    cache_dir = args.cache_dir
+    os.makedirs(cache_dir, exist_ok=True)
+    limit = int(args.cache_mb * 1024 * 1024)
+
+    def fetch(url):
+        path = fetch_url(ytdlp, url, cache_dir, args.no_cache)
+        trim_cache(cache_dir, limit)
+        return path
+
+    def prepare(url, path):
+        return player.prepare(path, probe(player.ffprobe, path))
+
+    feed = FeedSource(ytdlp, args.feed, args.shuffle)
+    prefetcher = Prefetcher(feed, fetch, prepare, verbose=True)
+    prefetcher.start()
+
+    if not args.pane:
+        player.out.write(RESET + HOME)
+        player.out.flush()
+
+    clip = 0
+    try:
+        while True:
+            item = prefetcher.take()
+            if item is None:
+                break
+            clip += 1
+            reason = player.play_stream(item)
+            if args.stats or os.environ.get("BRAINROT_STATS"):
+                gap = player.switch_gap_ms
+                log(
+                    "clip %d  %dx%d  %5.1fs  gap %s  %s\n"
+                    % (clip, item["cols"], item["rows"], player.clip_seconds,
+                       "first" if gap is None else "%d ms" % gap, item["url"]))
+            if reason in ("quit", "budget"):
+                break
+    finally:
+        prefetcher.stop_flag.set()
+        # drain whatever the worker is holding so no ffmpeg is left running
+        try:
+            while True:
+                item = prefetcher.queue.get_nowait()
+                item["decoder"].close()
+        except queue.Empty:
+            pass
+    return 0
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Play a video as coloured ASCII art in your terminal, "
                     "or in a corner pane while you keep working.")
-    parser.add_argument("video", help="path to a video ffmpeg can read, or a URL")
+    parser.add_argument("video", nargs="?",
+                        help="path to a video ffmpeg can read, or a URL")
+    parser.add_argument("--feed", metavar="URL", default=None,
+                        help="endless feed: a channel's Shorts tab, a playlist, "
+                             "a single video, or a file of URLs. Plays one clip "
+                             "after another, forever")
+    parser.add_argument("--shuffle", action="store_true",
+                        help="with --feed, play the list in random order")
+    parser.add_argument("--cache-mb", type=float, default=500,
+                        help="with --feed, cap the clip cache in megabytes "
+                             "(default 500, 0 for no cap)")
     parser.add_argument("--loop", action="store_true",
                         help="play forever, wrapping round with no gap")
     parser.add_argument("--pane", metavar="WxH", default=None,
@@ -808,6 +1093,10 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.ramp is not None and len(args.ramp) < 2:
         parser.error("--ramp needs at least 2 characters")
+    if not args.video and not args.feed:
+        parser.error("give a video file, a URL, or --feed URL")
+    if args.video and args.feed:
+        parser.error("give either a video or --feed, not both")
     if not args.cache_dir:
         args.cache_dir = os.path.join(tempfile.gettempdir(), "brainrot-cache")
     return play(args)

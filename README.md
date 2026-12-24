@@ -54,6 +54,12 @@ Full screen instead of a pane:
 python brainrot.py clip.mp4
 ```
 
+Or point it at a channel and let it run:
+
+```
+python brainrot.py --feed "https://www.youtube.com/@channel/shorts" --pane 28x30 --border
+```
+
 | flag | what it does |
 | --- | --- |
 | `--loop` | play forever. `ffmpeg -stream_loop -1` wraps round inside the decoder, so there is no restart gap and no drift |
@@ -64,8 +70,29 @@ python brainrot.py clip.mp4
 | `--mode half\|quad\|braille` | renderer, see below (default `quad`) |
 | `--fps N` | cap the frame rate. Halves the CPU cost at 30 |
 | `--ramp [CHARS]` | classic ASCII instead of blocks: one character per cell, picked by brightness |
+| `--feed URL` | play a list of clips one after another, forever. See below |
+| `--shuffle` | with `--feed`, play the list in random order |
+| `--cache-mb N` | with `--feed`, cap the clip cache (default 500, 0 for no cap) |
 
 Press `q` or Ctrl+C to quit. The cursor, colours and line wrapping are restored on the way out.
+
+## Endless feed
+
+One clip on loop is not the point. Point it at a channel's Shorts tab and it plays one after another, forever.
+
+```
+python brainrot.py --feed "https://www.youtube.com/@channel/shorts" --pane 28x30 --border
+```
+
+![one clip after another in the same pane](feed.gif)
+
+`--feed` takes a channel's Shorts tab, a playlist, a single video, or a file with one URL per line. yt-dlp resolves the list in flat-playlist mode: one request, no per-video metadata, and nothing downloaded until a clip is due.
+
+How the switch stays invisible: the next clip is downloaded and decoded while the current one plays, and its first frame is already in memory when the switch comes. Measured on this machine, the time between the last frame of one clip and the first frame of the next is 0 to 9 ms, less than one frame at 30 fps. A 14 second recording of three different clips back to back is in [feed-demo.mp4](feed-demo.mp4).
+
+The honest part: it fetches ahead by exactly one clip, not ten. YouTube rate-limits and bot-checks clients that pull hard, and a player that grabs a whole channel at once is how an address gets blocked. Every clip is cached on disk by URL, so a clip that comes round again is not fetched twice, and the cache is trimmed oldest-first once it passes `--cache-mb`.
+
+A clip that fails to fetch or decode is skipped and the feed carries on.
 
 ## Three renderers
 
@@ -130,6 +157,7 @@ Inside its own pane the player fills that pane, so `--pane` is not needed. Use `
 - **Braille is the most font-dependent.** Terminals draw braille dots as small circles with gaps, so how dotty it looks depends on your font and size.
 - **The loop seam is the clip's seam.** `--loop` repeats the file exactly. If the first and last frames do not match, you will see a jump once per loop.
 - **A URL is downloaded once** into a cache folder in your temp directory, then looped from disk. YouTube sometimes wants a sign-in; `yt-dlp --cookies-from-browser` handles that.
+- **Feed mode is not a scraper.** It fetches one clip ahead and keeps what it downloads. Pointing it at a large channel for a long time is a steady download per clip, the same traffic as watching them, not a bulk pull.
 
 People have been rendering video into terminals for a long time. This one adds a corner pane, a loop that does not stutter, and a quadrant renderer that keeps colour at twice the detail.
 
